@@ -23,7 +23,7 @@ const pool = new Pool({
 
 const IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 5 phút không có thông tin chat -> tự kết thúc phiên
 
-// Initialize Database Tables (giữ nguyên các bảng cũ + bổ sung bảng phục vụ gói trọn gói, trạng thái & chatbot theo IP)
+// Initialize Database Tables
 pool.query(`
   CREATE TABLE IF NOT EXISTS package_quotations (
       id SERIAL PRIMARY KEY,
@@ -170,7 +170,13 @@ pool.query(`
   ALTER TABLE chatbot_leads ADD COLUMN IF NOT EXISTS ended_by VARCHAR(120);
   ALTER TABLE chatbot_leads ADD COLUMN IF NOT EXISTS last_message_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
   ALTER TABLE chatbot_leads ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
-`).then(() => console.log("Database tables verified/created.")).catch(err => console.error("DB Init Error:", err));
+
+  INSERT INTO admins (username, password, full_name, role)
+  VALUES ('admin', '123456', 'Quản Trị Viên POWACO', 'Quản trị viên')
+  ON CONFLICT (username) DO NOTHING;
+`)
+  .then(() => console.log("Database tables verified/created."))
+  .catch(err => console.error("DB Init Error:", err));
 
 const upload = multer({ storage: multer.memoryStorage() });
 
@@ -232,17 +238,20 @@ function computeSessionRuntime(row, now = new Date()) {
   };
 }
 
-// Tự động kết thúc các phiên quá 5 phút không có thông tin chat
 async function closeExpiredSessions() {
-  await pool.query(
-    `UPDATE chatbot_leads
-     SET is_ended = true,
-         session_status = 'Đã kết thúc',
-         ended_at = COALESCE(ended_at, NOW()),
-         ended_by = COALESCE(ended_by, 'Tự động (quá 5 phút không chat)')
-     WHERE COALESCE(is_ended, false) = false
-       AND EXTRACT(EPOCH FROM (NOW() - COALESCE(last_message_at, last_active_at, created_at))) >= 300`
-  );
+  try {
+    await pool.query(
+      `UPDATE chatbot_leads
+       SET is_ended = true,
+           session_status = 'Đã kết thúc',
+           ended_at = COALESCE(ended_at, NOW()),
+           ended_by = COALESCE(ended_by, 'Tự động (quá 5 phút không chat)')
+       WHERE COALESCE(is_ended, false) = false
+         AND EXTRACT(EPOCH FROM (NOW() - COALESCE(last_message_at, last_active_at, created_at))) >= 300`
+    );
+  } catch (err) {
+    console.error('closeExpiredSessions warning:', err.message);
+  }
 }
 
 async function buildStoreContext() {
@@ -288,7 +297,7 @@ ${custs.rows.length ? custs.rows.map(r => `- ${r.name} (${r.address || 'An Giang
 `.trim();
 }
 
-function buildFallbackReply(userMessage, storeContext) {
+function buildFallbackReply(userMessage) {
   const msg = String(userMessage || '').toLowerCase();
   if (/(0\d{9})/.test(msg)) {
     return "Dạ em đã ghi nhận số điện thoại của Quý khách vào hệ thống hỗ trợ. Nhân viên kỹ thuật CÔNG TY CP ĐIỆN NƯỚC AN GIANG sẽ liên hệ tư vấn sớm nhất hoặc Quý khách có thể gọi trực tiếp Hotline 0296 3603 382 ạ.";
@@ -296,10 +305,45 @@ function buildFallbackReply(userMessage, storeContext) {
   if (msg.includes('giá') || msg.includes('trọn gói') || msg.includes('kw')) {
     return "Dạ Quý khách vui lòng cho em biết hóa đơn tiền điện hàng tháng khoảng bao nhiêu tiền hoặc công suất mong muốn (ví dụ 3kW, 5kW, 10kW...) để em tư vấn gói phù hợp, hoặc liên hệ Hotline 0296 3603 382 / Zalo để nhận báo giá chi tiết ạ.";
   }
-  return `Xin chào Quý khách! Em là trợ lý tư vấn Điện Năng Lượng Mặt Trời - CÔNG TY CP ĐIỆN NƯỚC AN GIANG (821 Trần Hưng Đạo, P. Bình Đức, An Giang). Quý khách cần tư vấn gói trọn gói, pin NLMT, biến tần hay dịch vụ lắp đặt? Hotline hỗ trợ: 0296 3603 382.\n\n${storeContext.slice(0, 600)}...`;
+  return "Xin chào Quý khách! Em là trợ lý tư vấn Điện Năng Lượng Mặt Trời - CÔNG TY CP ĐIỆN NƯỚC AN GIANG (821 Trần Hưng Đạo, P. Bình Đức, An Giang). Quý khách cần tư vấn gói trọn gói, pin NLMT, biến tần hay dịch vụ lắp đặt? Hotline hỗ trợ: 0296 3603 382.";
 }
 
-// --- API KẾT THÚC PHIÊN CHAT (KHÁCH HÀNG HOẶC TƯ VẤN VIÊN) ---
+// --- API ĐĂNG NHẬP QUẢN TRỊ ---
+app.post('/api/login', async (req, res) => {
+  try {
+    const username = String(req.body?.username || '').trim();
+    const password = String(req.body?.password || '').trim();
+
+    if (!username || !password) {
+      return res.status(400).json({ success: false, error: 'Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu!' });
+    }
+
+    const result = await pool.query(
+      'SELECT id, username, full_name, role FROM admins WHERE username = $1 AND password = $2 LIMIT 1',
+      [username, password]
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(401).json({ success: false, error: 'Sai tên đăng nhập hoặc mật khẩu!' });
+    }
+
+    const user = result.rows[0];
+    return res.json({
+      success: true,
+      user: {
+        id: user.id,
+        username: user.username,
+        full_name: user.full_name,
+        role: user.role
+      }
+    });
+  } catch (err) {
+    console.error('POST /api/login error:', err);
+    return res.status(500).json({ success: false, error: 'Lỗi máy chủ khi đăng nhập: ' + err.message });
+  }
+});
+
+// --- API KẾT THÚC PHIÊN CHAT ---
 app.post('/api/chat/end-session', async (req, res) => {
   try {
     await closeExpiredSessions();
@@ -394,7 +438,13 @@ app.post('/api/chat', async (req, res) => {
         botReply = `Dạ chào **${currentName}**. Quý khách vui lòng cung cấp **Số điện thoại** để hoàn tất thông tin bắt buộc trước khi tư vấn ạ.`;
       }
     } else {
-      const storeContext = await buildStoreContext();
+      let storeContext = '';
+      try {
+        storeContext = await buildStoreContext();
+      } catch (ctxErr) {
+        console.error('buildStoreContext warning:', ctxErr.message);
+      }
+
       if (process.env.GEMINI_API_KEY) {
         try {
           const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
@@ -423,13 +473,13 @@ app.post('/api/chat', async (req, res) => {
 
           const chatSession = model.startChat({ history: formattedHistory });
           const result = await chatSession.sendMessage(cleanMsg);
-          botReply = result.response.text() || buildFallbackReply(cleanMsg, storeContext);
+          botReply = result.response.text() || buildFallbackReply(cleanMsg);
         } catch (aiErr) {
           console.error('Gemini AI error:', aiErr.message);
-          botReply = buildFallbackReply(cleanMsg, storeContext);
+          botReply = buildFallbackReply(cleanMsg);
         }
       } else {
-        botReply = buildFallbackReply(cleanMsg, storeContext);
+        botReply = buildFallbackReply(cleanMsg);
       }
     }
 
@@ -502,7 +552,7 @@ app.post('/api/chat', async (req, res) => {
   }
 });
 
-// Lấy danh sách phiên chat / leads theo IP (mỗi phiên IP là 1 khách hàng, tự đóng sau 5 phút)
+// Lấy danh sách phiên chat / leads theo IP
 app.get('/api/chatbot-leads', async (req, res) => {
   try {
     await closeExpiredSessions();
