@@ -449,7 +449,7 @@ app.post('/api/chat', async (req, res) => {
         try {
           const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
           const model = genAI.getGenerativeModel({
-            model: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
+            model: process.env.GEMINI_MODEL || 'gemini-3.8-flash',
             systemInstruction: `${storeContext}\nThông tin khách hàng đã cung cấp: Tên = ${currentName}, SĐT = ${currentPhone}.`
           });
 
@@ -469,6 +469,11 @@ app.post('/api/chat', async (req, res) => {
             formattedHistory[formattedHistory.length - 1].parts[0].text === cleanMsg
           ) {
             formattedHistory.pop();
+          }
+
+          // Đảm bảo lịch sử luôn bắt đầu bằng role 'user' theo yêu cầu của Gemini API
+          while (formattedHistory.length > 0 && formattedHistory[0].role !== 'user') {
+            formattedHistory.shift();
           }
 
           const chatSession = model.startChat({ history: formattedHistory });
