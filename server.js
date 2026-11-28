@@ -21,6 +21,8 @@ const pool = new Pool({
   ssl: process.env.DATABASE_URL ? { rejectUnauthorized: false } : false
 });
 
+const IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 5 phút không có thông tin chat -> tự kết thúc phiên
+
 // Initialize Database Tables (giữ nguyên các bảng cũ + bổ sung bảng phục vụ gói trọn gói, trạng thái & chatbot theo IP)
 pool.query(`
   CREATE TABLE IF NOT EXISTS package_quotations (
@@ -147,6 +149,11 @@ pool.query(`
       chat_content TEXT,
       messages_json JSONB DEFAULT '[]'::jsonb,
       status VARCHAR(50) DEFAULT 'Chưa tư vấn',
+      session_status VARCHAR(50) DEFAULT 'Online',
+      is_ended BOOLEAN DEFAULT false,
+      ended_at TIMESTAMP,
+      ended_by VARCHAR(120),
+      last_message_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       last_active_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
   );
@@ -157,6 +164,11 @@ pool.query(`
   ALTER TABLE chatbot_leads ADD COLUMN IF NOT EXISTS client_ip VARCHAR(100);
   ALTER TABLE chatbot_leads ADD COLUMN IF NOT EXISTS session_token VARCHAR(120);
   ALTER TABLE chatbot_leads ADD COLUMN IF NOT EXISTS messages_json JSONB DEFAULT '[]'::jsonb;
+  ALTER TABLE chatbot_leads ADD COLUMN IF NOT EXISTS session_status VARCHAR(50) DEFAULT 'Online';
+  ALTER TABLE chatbot_leads ADD COLUMN IF NOT EXISTS is_ended BOOLEAN DEFAULT false;
+  ALTER TABLE chatbot_leads ADD COLUMN IF NOT EXISTS ended_at TIMESTAMP;
+  ALTER TABLE chatbot_leads ADD COLUMN IF NOT EXISTS ended_by VARCHAR(120);
+  ALTER TABLE chatbot_leads ADD COLUMN IF NOT EXISTS last_message_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
   ALTER TABLE chatbot_leads ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
 `).then(() => console.log("Database tables verified/created.")).catch(err => console.error("DB Init Error:", err));
 
@@ -181,8 +193,56 @@ function extractPhone(text) {
 
 function extractCustomerName(text) {
   const str = String(text || '');
-  const m = str.match(/(?:tôi tên là|mình tên là|tên em là|anh tên|chị tên|em tên)\s+([A-Za-zÀ-ỹ\s]{2,35})/i);
-  return m ? m[1].trim() : null;
+  const m = str.match(/(?:tôi tên là|mình tên là|tên em là|tên tôi là|anh tên|chị tên|em tên|tên:)\s*([A-Za-zÀ-ỹ\s]{2,40})/i);
+  return m ? m[1].replace(/(?:,|sđt|sdt|số điện thoại|điện thoại).*/i, '').trim() : null;
+}
+
+function parseNameAndPhone(text) {
+  const raw = String(text || '').trim();
+  const phone = extractPhone(raw);
+  let name = extractCustomerName(raw);
+
+  if (!name && phone) {
+    const withoutPhone = raw.replace(phone, '').replace(/[-–|,:/]+/g, ' ').trim();
+    const cleaned = withoutPhone.replace(/(?:sđt|sdt|số điện thoại|điện thoại|tên)/gi, '').trim();
+    if (/^[A-Za-zÀ-ỹ\s]{2,35}$/.test(cleaned)) {
+      name = cleaned;
+    }
+  }
+
+  return { name, phone };
+}
+
+function computeSessionRuntime(row, now = new Date()) {
+  const lastMsgTime = new Date(row.last_message_at || row.last_active_at || row.created_at);
+  const elapsedMs = Math.max(0, now - lastMsgTime);
+  const isExpiredByIdle = elapsedMs >= IDLE_TIMEOUT_MS;
+  const isClosed = Boolean(row.is_ended) || row.session_status === 'Đã kết thúc' || isExpiredByIdle;
+  const isOnline = !isClosed;
+
+  return {
+    isOnline,
+    isClosed,
+    isExpiredByIdle,
+    elapsedSeconds: Math.floor(elapsedMs / 1000),
+    onlineStatusText: isOnline ? 'Online' : 'Đã kết thúc',
+    endReason: row.is_ended
+      ? (row.ended_by || 'Đã kết thúc thủ công')
+      : (isExpiredByIdle ? 'Tự kết thúc sau 5 phút không chat' : null)
+  };
+}
+
+// Tự động kết thúc các phiên quá 5 phút không có thông tin chat
+async function closeExpiredSessions() {
+  await pool.query(
+    `UPDATE chatbot_leads
+     SET is_ended = true,
+         session_status = 'Đã kết thúc',
+         ended_at = COALESCE(ended_at, NOW()),
+         ended_by = COALESCE(ended_by, 'Tự động (quá 5 phút không chat)')
+     WHERE COALESCE(is_ended, false) = false
+       AND EXTRACT(EPOCH FROM (NOW() - COALESCE(last_message_at, last_active_at, created_at))) >= 300`
+  );
 }
 
 async function buildStoreContext() {
@@ -239,95 +299,156 @@ function buildFallbackReply(userMessage, storeContext) {
   return `Xin chào Quý khách! Em là trợ lý tư vấn Điện Năng Lượng Mặt Trời - CÔNG TY CP ĐIỆN NƯỚC AN GIANG (821 Trần Hưng Đạo, P. Bình Đức, An Giang). Quý khách cần tư vấn gói trọn gói, pin NLMT, biến tần hay dịch vụ lắp đặt? Hotline hỗ trợ: 0296 3603 382.\n\n${storeContext.slice(0, 600)}...`;
 }
 
-// --- API CHATBOT THEO IP + GEMINI AI ---
+// --- API KẾT THÚC PHIÊN CHAT (KHÁCH HÀNG HOẶC TƯ VẤN VIÊN) ---
+app.post('/api/chat/end-session', async (req, res) => {
+  try {
+    await closeExpiredSessions();
+    const clientIp = getClientIp(req);
+    const { leadId, endedBy } = req.body || {};
+
+    let updatedRes;
+    if (leadId) {
+      updatedRes = await pool.query(
+        `UPDATE chatbot_leads
+         SET is_ended = true,
+             session_status = 'Đã kết thúc',
+             ended_at = NOW(),
+             ended_by = $2
+         WHERE id = $1 RETURNING *`,
+        [leadId, endedBy || 'Tư vấn viên kết thúc phiên']
+      );
+    } else {
+      updatedRes = await pool.query(
+        `UPDATE chatbot_leads
+         SET is_ended = true,
+             session_status = 'Đã kết thúc',
+             ended_at = NOW(),
+             ended_by = $2
+         WHERE client_ip = $1 AND COALESCE(is_ended, false) = false
+         RETURNING *`,
+        [clientIp, endedBy || 'Khách hàng bấm kết thúc phiên']
+      );
+    }
+
+    res.json({ success: true, session: updatedRes.rows[0] || null });
+  } catch (err) {
+    console.error('POST /api/chat/end-session error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// --- API CHATBOT THEO IP + BẮT BUỘC TÊN & SĐT + TỰ NGẮT SAU 5 PHÚT + GEMINI AI ---
 app.post('/api/chat', async (req, res) => {
   try {
-    const { message, history } = req.body || {};
+    await closeExpiredSessions();
+
+    const { message, history, endSession } = req.body || {};
+    const clientIp = getClientIp(req);
+
+    if (endSession) {
+      await pool.query(
+        `UPDATE chatbot_leads
+         SET is_ended = true,
+             session_status = 'Đã kết thúc',
+             ended_at = NOW(),
+             ended_by = 'Khách hàng bấm kết thúc phiên'
+         WHERE client_ip = $1 AND COALESCE(is_ended, false) = false`,
+        [clientIp]
+      );
+      return res.json({
+        reply: 'Phiên chat đã được kết thúc. Cảm ơn Quý khách đã liên hệ CÔNG TY CP ĐIỆN NƯỚC AN GIANG!',
+        ended: true
+      });
+    }
+
     const cleanMsg = String(message || '').trim();
     if (!cleanMsg) {
       return res.status(400).json({ error: 'Nội dung tin nhắn trống' });
     }
 
-    const clientIp = getClientIp(req);
     const now = new Date();
-    const timeoutMinutes = 30; // Hết phiên nếu mất kết nối / không chat quá 30 phút
-
-    // Tìm phiên chat gần nhất của cùng IP
     const existingRes = await pool.query(
-      'SELECT * FROM chatbot_leads WHERE client_ip = $1 ORDER BY last_active_at DESC, id DESC LIMIT 1',
+      `SELECT * FROM chatbot_leads
+       WHERE client_ip = $1 AND COALESCE(is_ended, false) = false
+       ORDER BY id DESC LIMIT 1`,
       [clientIp]
     );
 
     let lead = existingRes.rows[0] || null;
-    const isSessionExpired = lead && lead.last_active_at
-      ? ((now - new Date(lead.last_active_at)) / (1000 * 60)) > timeoutMinutes
-      : false;
+    const parsed = parseNameAndPhone(cleanMsg);
 
-    const storeContext = await buildStoreContext();
+    const existingValidName = lead && lead.customer_name && lead.customer_name !== 'Khách vãng lai'
+      ? lead.customer_name
+      : null;
+    const currentName = parsed.name || existingValidName || null;
+    const currentPhone = parsed.phone || (lead && lead.phone ? lead.phone : null);
+    const hasRequiredInfo = Boolean(currentName && currentPhone);
+
     let botReply = '';
-
-    if (process.env.GEMINI_API_KEY) {
-      try {
-        const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-        const model = genAI.getGenerativeModel({
-          model: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
-          systemInstruction: storeContext
-        });
-
-        const formattedHistory = Array.isArray(history)
-          ? history
-              .slice(-12)
-              .filter(h => h && h.parts && h.parts[0] && typeof h.parts[0].text === 'string')
-              .map(h => ({
-                role: h.role === 'model' ? 'model' : 'user',
-                parts: [{ text: h.parts[0].text }]
-              }))
-          : [];
-
-        // Nếu history cuối cùng đã chứa chính tin nhắn hiện tại thì bỏ phần tử cuối để startChat + sendMessage không lặp
-        if (
-          formattedHistory.length > 0 &&
-          formattedHistory[formattedHistory.length - 1].role === 'user' &&
-          formattedHistory[formattedHistory.length - 1].parts[0].text === cleanMsg
-        ) {
-          formattedHistory.pop();
-        }
-
-        const chatSession = model.startChat({ history: formattedHistory });
-        const result = await chatSession.sendMessage(cleanMsg);
-        botReply = result.response.text() || buildFallbackReply(cleanMsg, storeContext);
-      } catch (aiErr) {
-        console.error('Gemini AI error:', aiErr.message);
-        botReply = buildFallbackReply(cleanMsg, storeContext);
+    if (!hasRequiredInfo) {
+      if (!currentName && !currentPhone) {
+        botReply = 'Để bắt đầu phiên tư vấn với CÔNG TY CP ĐIỆN NƯỚC AN GIANG, Quý khách vui lòng cho biết **Họ và Tên** cùng **Số điện thoại** ạ (ví dụ: *Nguyễn Văn An - 0912345678*).';
+      } else if (!currentName) {
+        botReply = `Dạ em đã nhận số điện thoại **${currentPhone}**. Quý khách vui lòng cho biết thêm **Họ và Tên** để hoàn tất thông tin bắt buộc trước khi tư vấn ạ.`;
+      } else {
+        botReply = `Dạ chào **${currentName}**. Quý khách vui lòng cung cấp **Số điện thoại** để hoàn tất thông tin bắt buộc trước khi tư vấn ạ.`;
       }
     } else {
-      botReply = buildFallbackReply(cleanMsg, storeContext);
+      const storeContext = await buildStoreContext();
+      if (process.env.GEMINI_API_KEY) {
+        try {
+          const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+          const model = genAI.getGenerativeModel({
+            model: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
+            systemInstruction: `${storeContext}\nThông tin khách hàng đã cung cấp: Tên = ${currentName}, SĐT = ${currentPhone}.`
+          });
+
+          const formattedHistory = Array.isArray(history)
+            ? history
+                .slice(-12)
+                .filter(h => h && h.parts && h.parts[0] && typeof h.parts[0].text === 'string')
+                .map(h => ({
+                  role: h.role === 'model' ? 'model' : 'user',
+                  parts: [{ text: h.parts[0].text }]
+                }))
+            : [];
+
+          if (
+            formattedHistory.length > 0 &&
+            formattedHistory[formattedHistory.length - 1].role === 'user' &&
+            formattedHistory[formattedHistory.length - 1].parts[0].text === cleanMsg
+          ) {
+            formattedHistory.pop();
+          }
+
+          const chatSession = model.startChat({ history: formattedHistory });
+          const result = await chatSession.sendMessage(cleanMsg);
+          botReply = result.response.text() || buildFallbackReply(cleanMsg, storeContext);
+        } catch (aiErr) {
+          console.error('Gemini AI error:', aiErr.message);
+          botReply = buildFallbackReply(cleanMsg, storeContext);
+        }
+      } else {
+        botReply = buildFallbackReply(cleanMsg, storeContext);
+      }
     }
 
-    const detectedPhone = extractPhone(cleanMsg);
-    const detectedName = extractCustomerName(cleanMsg);
     const timeStr = now.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
-    const entryLine = `[${timeStr}] Khách (${clientIp}): ${cleanMsg}\n[${timeStr}] AI: ${botReply}`;
+    const entryLine = `[${timeStr}] ${currentName || 'Khách'} (${currentPhone || 'Chưa có SĐT'} | IP: ${clientIp}): ${cleanMsg}\n[${timeStr}] AI: ${botReply}`;
+    const leadStatus = hasRequiredInfo ? 'Đang tư vấn' : 'Chờ đủ Tên & SĐT';
 
-    if (!lead || isSessionExpired) {
+    if (!lead) {
       const sessionToken = `IP-${clientIp}-${Date.now()}`;
       const initMessages = [
         { sender: 'user', text: cleanMsg, time: now.toISOString(), ip: clientIp },
         { sender: 'bot', text: botReply, time: now.toISOString(), ip: clientIp }
       ];
       const inserted = await pool.query(
-        `INSERT INTO chatbot_leads (client_ip, session_token, customer_name, phone, chat_content, messages_json, status, last_active_at)
-         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8) RETURNING *`,
-        [
-          clientIp,
-          sessionToken,
-          detectedName || 'Khách vãng lai',
-          detectedPhone,
-          entryLine,
-          JSON.stringify(initMessages),
-          'Đang chat',
-          now
-        ]
+        `INSERT INTO chatbot_leads
+          (client_ip, session_token, customer_name, phone, chat_content, messages_json, status, session_status, is_ended, last_message_at, last_active_at)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, 'Online', false, $8, $8)
+         RETURNING *`,
+        [clientIp, sessionToken, currentName || 'Khách vãng lai', currentPhone, entryLine, JSON.stringify(initMessages), leadStatus, now]
       );
       lead = inserted.rows[0];
     } else {
@@ -339,27 +460,26 @@ app.post('/api/chat', async (req, res) => {
         { sender: 'user', text: cleanMsg, time: now.toISOString(), ip: clientIp },
         { sender: 'bot', text: botReply, time: now.toISOString(), ip: clientIp }
       );
-
-      const updatedContent = lead.chat_content
-        ? `${lead.chat_content}\n${entryLine}`
-        : entryLine;
-
-      const updatedName = detectedName || (lead.customer_name && lead.customer_name !== 'Khách vãng lai' ? lead.customer_name : 'Khách vãng lai');
-      const updatedPhone = detectedPhone || lead.phone || null;
-      const updatedStatus = lead.status === 'Đã tư vấn' ? 'Đang chat' : (lead.status || 'Đang chat');
+      const updatedContent = lead.chat_content ? `${lead.chat_content}\n${entryLine}` : entryLine;
 
       const updated = await pool.query(
         `UPDATE chatbot_leads
-         SET customer_name = $1, phone = $2, chat_content = $3, messages_json = $4::jsonb, status = $5, last_active_at = $6
+         SET customer_name = $1,
+             phone = $2,
+             chat_content = $3,
+             messages_json = $4::jsonb,
+             status = $5,
+             session_status = 'Online',
+             is_ended = false,
+             last_message_at = $6,
+             last_active_at = $6
          WHERE id = $7 RETURNING *`,
-        [updatedName, updatedPhone, updatedContent, JSON.stringify(msgList), updatedStatus, now, lead.id]
+        [currentName || 'Khách vãng lai', currentPhone, updatedContent, JSON.stringify(msgList), leadStatus, now, lead.id]
       );
       lead = updated.rows[0];
     }
 
-    const diffSeconds = Math.max(0, Math.floor((new Date() - new Date(lead.last_active_at)) / 1000));
-    const chatStatus = diffSeconds <= 180 ? 'Đang hoạt động (Online)' : 'Tạm nghỉ / Chờ phản hồi';
-
+    const runtime = computeSessionRuntime(lead, now);
     res.json({
       reply: botReply,
       session: {
@@ -368,9 +488,12 @@ app.post('/api/chat', async (req, res) => {
         session_token: lead.session_token,
         customer_name: lead.customer_name,
         phone: lead.phone,
+        has_required_info: hasRequiredInfo,
         status: lead.status,
-        live_status: chatStatus,
-        last_active_at: lead.last_active_at
+        session_status: runtime.onlineStatusText,
+        is_online: runtime.isOnline,
+        idle_timeout_seconds: 300,
+        last_message_at: lead.last_message_at
       }
     });
   } catch (err) {
@@ -379,23 +502,23 @@ app.post('/api/chat', async (req, res) => {
   }
 });
 
-// Lấy danh sách phiên chat / leads theo IP (mỗi IP/phiên là 1 khách hàng)
+// Lấy danh sách phiên chat / leads theo IP (mỗi phiên IP là 1 khách hàng, tự đóng sau 5 phút)
 app.get('/api/chatbot-leads', async (req, res) => {
   try {
-    const result = await pool.query('SELECT * FROM chatbot_leads ORDER BY last_active_at DESC, id DESC');
+    await closeExpiredSessions();
+    const result = await pool.query(
+      'SELECT * FROM chatbot_leads ORDER BY COALESCE(is_ended, false) ASC, COALESCE(last_message_at, last_active_at, created_at) DESC, id DESC'
+    );
     const now = new Date();
     const rows = result.rows.map(r => {
-      const lastActive = r.last_active_at || r.created_at;
-      const diffMinutes = lastActive ? (now - new Date(lastActive)) / (1000 * 60) : 999;
-      const isOnlineSession = diffMinutes <= 3;
-      const isSessionOpen = diffMinutes <= 30;
+      const runtime = computeSessionRuntime(r, now);
       return {
         ...r,
-        is_online_session: isOnlineSession,
-        is_session_open: isSessionOpen,
-        session_state_label: isOnlineSession
-          ? 'Đang chat trực tuyến'
-          : (isSessionOpen ? 'Phiên đang mở (cùng IP)' : 'Hết phiên / Mất kết nối')
+        is_online_session: runtime.isOnline,
+        session_status: runtime.onlineStatusText,
+        session_state_label: runtime.onlineStatusText,
+        end_reason: runtime.endReason,
+        seconds_since_last_chat: runtime.elapsedSeconds
       };
     });
     res.json(rows);
